@@ -17,13 +17,18 @@ type uiModelPersistence struct {
 	logger   *log.Logger
 }
 
-func newUIModelPersistence(logger *log.Logger) *uiModelPersistence {
+// appDataDir is where the application keeps data between runs
+func appDataDir() string {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		homeDir = "."
 	}
+	return filepath.Join(homeDir, ".smart-trainer")
+}
+
+func newUIModelPersistence(logger *log.Logger) *uiModelPersistence {
 	p := &uiModelPersistence{
-		filePath: filepath.Join(homeDir, ".smart-trainer", "ui_state.json"),
+		filePath: filepath.Join(appDataDir(), "ui_state.json"),
 		logger:   logger,
 	}
 	p.load()

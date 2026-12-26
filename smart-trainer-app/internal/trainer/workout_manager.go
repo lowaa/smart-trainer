@@ -15,76 +15,24 @@ const (
 	cmdStart workoutCommand = iota
 	cmdPause
 	cmdStop
+	cmdSkipBlock
 )
 
-const (
-	hrPidKp          = 2.5
-	hrPidKi          = 0.15
-	hrPidKd          = 0.5
-	hrPidOutputMin   = 50
-	hrPidIntegralMax = 150
-	// my poor legs
-	hrPidMaxFTPMult  = 1.0
-)
+// Sensors report about once per second. This allows for short radio gaps, but a rider must not be
+// driven to full power for long by a heart rate that is no longer being measured.
+const maxSensorReadingAge = 10 * time.Second
 
-// hrPIDState holds the state for the heart rate PID controller
-type hrPIDState struct {
-	integral      float64 // Accumulated integral term
-	lastError     float64 // Previous error for derivative calculation
-	currentOutput float64 // Current power output
-	initialized   bool    // Whether the PID has been initialized
+// blockProgress is the position in the workout. Times are workout elapsed times.
+type blockProgress struct {
+	idx       int           // May be one past the last block, when the workout is complete
+	start     time.Duration // When the block started
+	waiting   bool          // The block has not reached its target yet
+	holdStart time.Duration // When the block's Duration started. Only valid if not waiting
 }
 
-// reset clears the PID state for a new workout or block
-func (p *hrPIDState) reset() {
-	p.integral = 0
-	p.lastError = 0
-	p.currentOutput = 0
-	p.initialized = false
-}
-
-// update runs one iteration of the PID controller
-// targetHR: desired heart rate in bpm
-// currentHR: actual heart rate in bpm
-// maxOutput: maximum power output in watts (typically FTP * hrPidMaxFTPMult)
-// returns: power output in watts
-func (p *hrPIDState) update(targetHR, currentHR, maxOutput float64) float64 {
-	// Initialize output to a reasonable starting power if first run
-	if !p.initialized {
-		p.currentOutput = 100 // Start at 100W
-		p.initialized = true
-	}
-
-	// Error: positive when HR is below target (need more power)
-	err := targetHR - currentHR
-
-	// Proportional term
-	pTerm := hrPidKp * err
-
-	// Integral term with anti-windup
-	p.integral += err
-	if p.integral > hrPidIntegralMax {
-		p.integral = hrPidIntegralMax
-	} else if p.integral < -hrPidIntegralMax {
-		p.integral = -hrPidIntegralMax
-	}
-	iTerm := hrPidKi * p.integral
-
-	// Derivative term (disabled by default, but included for completeness)
-	dTerm := hrPidKd * (err - p.lastError)
-	p.lastError = err
-
-	// Calculate new output
-	p.currentOutput += pTerm + iTerm + dTerm
-
-	// Clamp output to valid range (max is based on FTP to prevent excessive power)
-	if p.currentOutput < hrPidOutputMin {
-		p.currentOutput = hrPidOutputMin
-	} else if p.currentOutput > maxOutput {
-		p.currentOutput = maxOutput
-	}
-
-	return p.currentOutput
+func newBlockProgress(workout *Workout, idx int, start time.Duration) blockProgress {
+	waiting := workout != nil && idx < len(workout.Blocks) && workout.Blocks[idx].TargetReach != TargetReachNone
+	return blockProgress{idx: idx, start: start, waiting: waiting, holdStart: start}
 }
 
 // WorkoutManager manages workout execution and communicates with UIModel and DeviceHandler
@@ -100,12 +48,16 @@ type WorkoutManager struct {
 	ftp     int16 // Functional Threshold Power in watts
 	maxHR   int16 // Maximum heart rate in bpm
 
-	// PID controller state for HR mode (protected by mu)
-	hrPID        hrPIDState
-	lastBlockIdx int // Track block changes to reset PID
+	// Controller state for HR mode (protected by mu)
+	hrControl    hrController
+	hrPower      int16 // Power chosen for the current HR mode block
+	hrLost       bool
+	progress     blockProgress
+	lastBlockIdx int // Track block changes to reset the controller
 
 	// Workout data tracking
-	tracker *WorkoutTracker
+	tracker  *WorkoutTracker
+	recorder *RideRecorder // Only used by the workout goroutine
 
 	// Goroutine management
 	cmdChan      chan workoutCommand
@@ -121,12 +73,15 @@ const (
 )
 
 // NewWorkoutManager creates a new WorkoutManager
-func NewWorkoutManager(model *UIModel, deviceHandler *DeviceHandler, logger *log.Logger) *WorkoutManager {
+func NewWorkoutManager(model *UIModel, deviceHandler *DeviceHandler, recorder *RideRecorder, logger *log.Logger) *WorkoutManager {
 	if model == nil {
 		panic("WorkoutManager: model cannot be nil")
 	}
 	if deviceHandler == nil {
 		panic("WorkoutManager: deviceHandler cannot be nil")
+	}
+	if recorder == nil {
+		panic("WorkoutManager: recorder cannot be nil")
 	}
 	if logger == nil {
 		panic("WorkoutManager: logger cannot be nil")
@@ -141,6 +96,7 @@ func NewWorkoutManager(model *UIModel, deviceHandler *DeviceHandler, logger *log
 		maxHR:         DefaultMaxHR,
 		lastBlockIdx:  -1,
 		tracker:       NewWorkoutTracker(),
+		recorder:      recorder,
 		cmdChan:       make(chan workoutCommand, 1),
 		doneChan:      make(chan struct{}),
 	}
@@ -194,7 +150,8 @@ func (wm *WorkoutManager) SetWorkout(workout *Workout) {
 	}
 
 	wm.workout = workout
-	wm.hrPID.reset()
+	wm.progress = newBlockProgress(workout, 0, 0)
+	wm.resetHRControl()
 	wm.lastBlockIdx = -1
 
 	wm.tracker = NewWorkoutTracker()
@@ -255,6 +212,20 @@ func (wm *WorkoutManager) Pause() {
 	wm.cmdChan <- cmdPause
 }
 
+// SkipBlock ends the current block. A block that waits for a heart rate may never end by itself.
+func (wm *WorkoutManager) SkipBlock() {
+	wm.mu.RLock()
+	status := wm.status
+	wm.mu.RUnlock()
+
+	if status != WorkoutStatusRunning {
+		wm.logger.Printf("WorkoutManager: Cannot skip block - workout not running")
+		return
+	}
+
+	wm.cmdChan <- cmdSkipBlock
+}
+
 // Stop stops the workout and resets state
 func (wm *WorkoutManager) Stop() {
 	wm.mu.RLock()
@@ -300,12 +271,7 @@ func (wm *WorkoutManager) buildState() WorkoutState {
 	}
 
 	elapsed := wm.tracker.GetElapsedTime(nil)
-	totalDuration := wm.workout.TotalDuration()
-	if elapsed > totalDuration {
-		elapsed = totalDuration
-	}
 	state.ElapsedTime = elapsed
-	state.RemainingTime = totalDuration - elapsed
 	state.AvgPowerWatts = wm.tracker.GetWorkoutAvgPower(nil)
 	state.AvgHeartRate = wm.tracker.GetWorkoutAvgHeartRate(nil)
 
@@ -313,108 +279,152 @@ func (wm *WorkoutManager) buildState() WorkoutState {
 		return state
 	}
 
-	// Find current block and time within block
-	var blockStartTime time.Duration
-	for i, block := range wm.workout.Blocks {
-		blockEndTime := blockStartTime + block.Duration
-		if elapsed < blockEndTime {
-			state.CurrentBlockIdx = i
-			state.BlockElapsedTime = elapsed - blockStartTime
-			state.BlockRemainingTime = blockEndTime - elapsed
+	progress := wm.progress
+	if progress.idx >= len(wm.workout.Blocks) {
+		return state
+	}
+	block := &wm.workout.Blocks[progress.idx]
 
-			// Calculate targets based on block mode
-			if block.TargetMode == BlockTargetModeHeartRate {
-				// HR mode: compute target heart rate
-				state.TargetHeartRate = int16(block.TargetMaxHRMult * float64(wm.maxHR))
-				// For HR mode, we use the PID output which is tracked separately
-				// Set a placeholder - actual power is determined by PID controller
-				state.TargetPowerWatts = int16(wm.hrPID.currentOutput)
-			} else {
-				// FTP mode: calculate interpolated FTP multiplier for ramps
-				if block.Duration > 0 {
-					progress := float64(state.BlockElapsedTime) / float64(block.Duration)
-					state.CurrentTargetFTP = block.StartFTPMult + (block.EndFTPMult-block.StartFTPMult)*progress
-				} else {
-					state.CurrentTargetFTP = block.StartFTPMult
-				}
-				state.TargetPowerWatts = int16(state.CurrentTargetFTP * float64(wm.ftp))
-				state.TargetHeartRate = 0
-			}
-			return state
-		}
-		blockStartTime = blockEndTime
+	state.CurrentBlockIdx = progress.idx
+	state.WaitingForTarget = progress.waiting
+	if progress.waiting {
+		state.BlockElapsedTime = elapsed - progress.start
+		state.BlockRemainingTime = block.Duration
+	} else {
+		state.BlockElapsedTime = min(elapsed-progress.holdStart, block.Duration)
+		state.BlockRemainingTime = block.Duration - state.BlockElapsedTime
+	}
+	state.RemainingTime = state.BlockRemainingTime
+	for _, later := range wm.workout.Blocks[progress.idx+1:] {
+		state.RemainingTime += later.Duration
 	}
 
-	// Past the end - use last block's end value
-	lastBlock := wm.workout.Blocks[len(wm.workout.Blocks)-1]
-	state.CurrentBlockIdx = len(wm.workout.Blocks) - 1
-	state.CurrentTargetFTP = lastBlock.EndFTPMult
-	state.TargetPowerWatts = int16(lastBlock.EndFTPMult * float64(wm.ftp))
+	if block.TargetMode == BlockTargetModeHeartRate {
+		state.TargetHeartRate = int16(wm.targetHR(block))
+		state.TargetPowerWatts = wm.hrPower
+		state.HeartRateLost = wm.hrLost
+		return state
+	}
+
+	// FTP mode: interpolate the FTP multiplier for ramps
+	state.CurrentTargetFTP = block.StartFTPMult
+	if block.Duration > 0 {
+		ramp := float64(state.BlockElapsedTime) / float64(block.Duration)
+		state.CurrentTargetFTP += (block.EndFTPMult - block.StartFTPMult) * ramp
+	}
+	state.TargetPowerWatts = int16(state.CurrentTargetFTP * float64(wm.ftp))
 	return state
 }
 
-// getCurrentBlock returns the current workout block, or nil if none.
-// MUST be called with mu held.
-func (wm *WorkoutManager) getCurrentBlock() *WorkoutBlock {
-	if wm.workout == nil || len(wm.workout.Blocks) == 0 {
-		return nil
-	}
-
-	elapsed := wm.tracker.GetElapsedTime(nil)
-	var blockStartTime time.Duration
-	for i, block := range wm.workout.Blocks {
-		blockEndTime := blockStartTime + block.Duration
-		if elapsed < blockEndTime {
-			return &wm.workout.Blocks[i]
-		}
-		blockStartTime = blockEndTime
-	}
-
-	return nil
+func (wm *WorkoutManager) targetHR(block *WorkoutBlock) float64 {
+	return block.TargetMaxHRMult * float64(wm.maxHR)
 }
 
-// sendTargetPower sends the target power to the trainer via DeviceHandler.
+// advance moves progress to the block for the elapsed time, and returns false if the workout is complete.
+// currentHR is nil if there is no recent reading; a block that is waiting for its target then keeps waiting.
+// MUST be called with mu held.
+func (wm *WorkoutManager) advance(elapsed time.Duration, currentHR *float64) bool {
+	for wm.progress.idx < len(wm.workout.Blocks) {
+		block := &wm.workout.Blocks[wm.progress.idx]
+		if wm.progress.waiting {
+			if currentHR == nil || !block.TargetReach.IsReached(wm.targetHR(block), *currentHR) {
+				return true
+			}
+			wm.logger.Printf("WorkoutManager: Reached target heart rate, holding for %v", block.Duration)
+			wm.progress.waiting = false
+			wm.progress.holdStart = elapsed
+		}
+
+		end := wm.progress.holdStart + block.Duration
+		if elapsed < end {
+			return true
+		}
+		wm.progress = newBlockProgress(wm.workout, wm.progress.idx+1, end)
+	}
+	return false
+}
+
+// resetHRControl clears the HR mode state.
+// MUST be called with mu held.
+func (wm *WorkoutManager) resetHRControl() {
+	wm.hrControl.reset()
+	wm.hrPower = 0
+	wm.hrLost = false
+}
+
+// updateHRPower sets the power for an HR mode block. currentHR is nil if there is no recent reading.
+// MUST be called with mu held.
+func (wm *WorkoutManager) updateHRPower(block *WorkoutBlock, currentHR *float64) {
+	if currentHR == nil {
+		if !wm.hrLost {
+			wm.logger.Printf("WorkoutManager: No heart rate signal - holding %d W", hrControlOutputMin)
+		}
+		wm.hrLost = true
+		wm.hrPower = hrControlOutputMin
+		return
+	}
+	if wm.hrLost {
+		wm.logger.Printf("WorkoutManager: Heart rate signal is back")
+	}
+	wm.hrLost = false
+
+	targetHR := wm.targetHR(block)
+	ftp := float64(wm.ftp)
+	if block.TargetReach == TargetReachFalling {
+		// Recovery: the controller would add power when heart rate falls below the target
+		wm.hrPower = hrControlOutputMin
+		return
+	}
+	if wm.progress.waiting {
+		// The controller eases off near the target, which would make the wait much longer
+		wm.hrPower = int16(hrReachFTPMult * ftp)
+		return
+	}
+
+	if block.TargetReach == TargetReachRising && !wm.hrControl.initialized {
+		wm.hrControl.start(hrControlStartReachedFTPMult * ftp)
+	}
+	wm.hrPower = int16(wm.hrControl.update(targetHR, *currentHR, ftp))
+	wm.logger.Printf("WorkoutManager: HR control - target=%.0f, current=%.0f, output=%dW", targetHR, *currentHR, wm.hrPower)
+}
+
+// sendTargetPower sends the target power to the trainer via DeviceHandler, and returns true if it was sent.
 // No lock needed - only makes external calls.
-func (wm *WorkoutManager) sendTargetPower(watts int16) {
+func (wm *WorkoutManager) sendTargetPower(watts int16) bool {
 	// Get trainer address from control state
 	trainerState := wm.model.GetTrainerControlState()
 	if !trainerState.ControlAcquired {
 		wm.logger.Printf("WorkoutManager: Cannot set power - trainer control not acquired")
-		return
+		return false
 	}
 
 	if trainerState.ConnectedAddress == "" {
 		wm.logger.Printf("WorkoutManager: Cannot set power - no trainer connected")
-		return
+		return false
 	}
 
 	err := wm.deviceHandler.SetTargetPower(trainerState.ConnectedAddress, watts)
 	if err != nil {
 		wm.logger.Printf("WorkoutManager: Failed to set target power: %v", err)
-		return
+		return false
 	}
 
 	// Update model with new target power
 	wm.model.SetTargetPower(watts)
 	wm.logger.Printf("WorkoutManager: Set target power to %d W", watts)
+	return true
 }
 
 // tickResult holds the result of processing a timer tick
 type tickResult struct {
-	state        WorkoutState
-	skip         bool          // status wasn't running, skip this tick
-	completed    bool          // workout just completed
-	block        *WorkoutBlock // current block (nil if none)
-	blockIdx     int           // current block index
-	ftp          int16         // FTP value
-	maxHR        int16         // Max HR value
-	pidOutput    float64       // PID output power (for HR mode)
-	blockChanged bool          // true if we moved to a new block
+	state     WorkoutState
+	skip      bool // status wasn't running, skip this tick
+	completed bool // workout just completed
 }
 
 // handleTick processes a timer tick under lock and returns what actions to take.
-// Uses defer for safe lock management.
-func (wm *WorkoutManager) handleTick(currentHR float64) tickResult {
+// currentHR is nil if there is no recent reading.
+func (wm *WorkoutManager) handleTick(currentHR *float64) tickResult {
 	wm.mu.Lock()
 	defer wm.mu.Unlock()
 
@@ -422,46 +432,45 @@ func (wm *WorkoutManager) handleTick(currentHR float64) tickResult {
 		return tickResult{skip: true}
 	}
 
-	if wm.tracker.GetElapsedTime(nil) >= wm.workout.TotalDuration() {
+	if !wm.advance(wm.tracker.GetElapsedTime(nil), currentHR) {
 		wm.status = WorkoutStatusIdle
 		return tickResult{state: wm.buildState(), completed: true}
 	}
 
 	state := wm.buildState()
-	block := wm.getCurrentBlock()
+	block := &wm.workout.Blocks[state.CurrentBlockIdx]
 
 	// Check if block changed
 	blockChanged := state.CurrentBlockIdx != wm.lastBlockIdx
 	if blockChanged {
 		wm.logger.Printf("WorkoutManager: Moved to block %d", state.CurrentBlockIdx)
-		wm.hrPID.reset() // Reset PID when entering new block
+		wm.resetHRControl()
 		wm.lastBlockIdx = state.CurrentBlockIdx
 	}
 
-	result := tickResult{
-		state:        state,
-		block:        block,
-		blockIdx:     state.CurrentBlockIdx,
-		ftp:          wm.ftp,
-		maxHR:        wm.maxHR,
-		blockChanged: blockChanged,
+	if block.TargetMode == BlockTargetModeHeartRate {
+		wm.updateHRPower(block, currentHR)
+		state.TargetPowerWatts = wm.hrPower
+		state.HeartRateLost = wm.hrLost
 	}
 
-	// If this is a heart rate mode block, run the PID controller
-	if block != nil && block.TargetMode == BlockTargetModeHeartRate {
-		targetHR := block.TargetMaxHRMult * float64(wm.maxHR)
-		maxPower := hrPidMaxFTPMult * float64(wm.ftp)
-		result.pidOutput = wm.hrPID.update(targetHR, currentHR, maxPower)
-		wm.logger.Printf("WorkoutManager: HR PID - target=%.0f, current=%.0f, output=%.0fW (max=%.0fW)",
-			targetHR, currentHR, result.pidOutput, maxPower)
-	}
+	return tickResult{state: state}
+}
 
-	return result
+// readHeartRate returns the current heart rate, or nil if there is no usable reading
+func (wm *WorkoutManager) readHeartRate(now time.Time) *float64 {
+	hr := wm.model.GetFreshMetric(MetricHeartRate, now, maxSensorReadingAge)
+	// Monitors report 0 when they lose skin contact
+	if hr == nil || *hr <= 0 {
+		return nil
+	}
+	return hr
 }
 
 // runWorkoutLoop is the main goroutine that manages workout execution.
 func (wm *WorkoutManager) runWorkoutLoop() {
 	defer wm.wg.Done()
+	defer wm.recorder.Close()
 
 	ticker := time.NewTicker(1 * time.Second)
 	ticker.Stop() // Start stopped, will be started when workout starts
@@ -484,13 +493,14 @@ func (wm *WorkoutManager) runWorkoutLoop() {
 					defer wm.mu.Unlock()
 					freshStart = wm.status == WorkoutStatusReady
 					wm.status = WorkoutStatusRunning
-					wm.hrPID.reset()
+					wm.resetHRControl()
 					wm.lastBlockIdx = -1
 					return wm.buildState()
 				}()
 
 				if freshStart {
 					wm.tracker.Start(nil)
+					wm.recorder.Start(state.Workout.Name, time.Now())
 				} else {
 					wm.tracker.Resume(nil)
 				}
@@ -511,15 +521,26 @@ func (wm *WorkoutManager) runWorkoutLoop() {
 				wm.model.SetWorkoutState(state)
 				wm.logger.Printf("WorkoutManager: Workout paused")
 
+			case cmdSkipBlock:
+				wm.mu.Lock()
+				// The workout may have completed or paused since the command was sent
+				if wm.status == WorkoutStatusRunning {
+					wm.logger.Printf("WorkoutManager: Skipping block %d", wm.progress.idx)
+					wm.progress = newBlockProgress(wm.workout, wm.progress.idx+1, wm.tracker.GetElapsedTime(nil))
+				}
+				wm.mu.Unlock()
+
 			case cmdStop:
 				ticker.Stop()
 				wm.tracker.Stop(nil)
+				wm.recorder.Close()
 				state := func() WorkoutState {
 					wm.mu.Lock()
 					defer wm.mu.Unlock()
 					wm.tracker = NewWorkoutTracker()
 					wm.status = WorkoutStatusReady
-					wm.hrPID.reset()
+					wm.progress = newBlockProgress(wm.workout, 0, 0)
+					wm.resetHRControl()
 					wm.lastBlockIdx = -1
 					return wm.buildState()
 				}()
@@ -532,8 +553,7 @@ func (wm *WorkoutManager) runWorkoutLoop() {
 		case <-ticker.C:
 			now := time.Now()
 
-			// Get current heart rate from model (for HR mode blocks)
-			currentHR := wm.model.GetLatestData()[MetricHeartRate]
+			currentHR := wm.readHeartRate(now)
 
 			result := wm.handleTick(currentHR)
 
@@ -544,28 +564,30 @@ func (wm *WorkoutManager) runWorkoutLoop() {
 			if result.completed {
 				ticker.Stop()
 				wm.tracker.Stop(nil)
+				wm.recorder.Close()
 				wm.model.SetWorkoutState(result.state)
 				wm.logger.Printf("WorkoutManager: Workout complete!")
 				continue
 			}
 
-			// Determine target power based on block mode
-			var targetPower int16
-			if result.block != nil && result.block.TargetMode == BlockTargetModeHeartRate {
-				// HR mode: use PID output
-				targetPower = int16(result.pidOutput)
-			} else {
-				// FTP mode: use FTP multiplier
-				targetPower = int16(float64(result.ftp) * result.state.CurrentTargetFTP)
-			}
-
-			// Send power if changed
-			if targetPower != lastTargetPower {
-				wm.sendTargetPower(targetPower)
+			// Only remember power that was sent, so a failed write is retried on the next tick
+			targetPower := result.state.TargetPowerWatts
+			if targetPower != lastTargetPower && wm.sendTargetPower(targetPower) {
 				lastTargetPower = targetPower
 			}
 
-			wm.tracker.Submit(&now, WorkoutData{Power: float64(targetPower), HeartRate: currentHR})
+			data := WorkoutData{Power: float64(targetPower)}
+			if currentHR != nil {
+				data.HeartRate = *currentHR
+			}
+			wm.tracker.Submit(&now, data)
+			wm.recorder.Record(&RideSample{
+				Timestamp:   now,
+				State:       &result.state,
+				HeartRate:   currentHR,
+				ActualPower: wm.model.GetFreshMetric(MetricInstantaneousPower, now, maxSensorReadingAge),
+				Cadence:     wm.model.GetFreshMetric(MetricInstantaneousCadence, now, maxSensorReadingAge),
+			})
 
 			wm.model.SetWorkoutState(result.state)
 		}
