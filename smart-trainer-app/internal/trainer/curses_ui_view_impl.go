@@ -239,9 +239,7 @@ func (ui *CursesUIViewImpl) SetWorkoutList(workouts []Workout) {
 	ui.workoutList.Clear()
 
 	for _, workout := range workouts {
-		duration := workout.TotalDuration()
-		durationStr := formatDuration(duration)
-		ui.workoutList.AddItem(workout.Name, durationStr, 0, nil)
+		ui.workoutList.AddItem(workout.Name, formatWorkoutDuration(&workout), 0, nil)
 	}
 
 	// Update details for first item if list is not empty
@@ -250,8 +248,20 @@ func (ui *CursesUIViewImpl) SetWorkoutList(workouts []Workout) {
 	}
 }
 
+// formatWorkoutDuration formats the length of a workout, which is only a minimum if blocks wait for a target
+func formatWorkoutDuration(workout *Workout) string {
+	duration := formatDuration(workout.TotalDuration())
+	if workout.IsOpenEnded() {
+		return duration + " + time to reach targets"
+	}
+	return duration
+}
+
 // formatDuration formats a duration for display
 func formatDuration(d time.Duration) string {
+	if d < time.Minute {
+		return fmt.Sprintf("%d sec", int(d.Seconds()))
+	}
 	minutes := int(d.Minutes())
 	if minutes >= 60 {
 		hours := minutes / 60
@@ -280,18 +290,14 @@ func (ui *CursesUIViewImpl) updateWorkoutDetailsDisplay(index int) {
 		workout := ui.workouts[index]
 		text = "\n"
 		text += fmt.Sprintf("  [yellow]%s[white]\n\n", workout.Name)
-		text += fmt.Sprintf("  [gray]Duration:[white] %s\n", formatDuration(workout.TotalDuration()))
+		text += fmt.Sprintf("  [gray]Duration:[white] %s\n", formatWorkoutDuration(&workout))
 		text += fmt.Sprintf("  [gray]Blocks:[white] %d\n\n", len(workout.Blocks))
 
 		// Show block breakdown
 		text += "  [gray]Structure:[white]\n"
 		for i, block := range workout.Blocks {
 			blockDur := formatDuration(block.Duration)
-			if block.StartFTPMult == block.EndFTPMult {
-				text += fmt.Sprintf("    %d. %.0f%% FTP for %s\n", i+1, block.StartFTPMult*100, blockDur)
-			} else {
-				text += fmt.Sprintf("    %d. %.0f%% → %.0f%% FTP for %s\n", i+1, block.StartFTPMult*100, block.EndFTPMult*100, blockDur)
-			}
+			text += fmt.Sprintf("    %d. %s for %s\n", i+1, block.TargetDescription(), blockDur)
 		}
 		text += "\n  [green]Press Enter to start this workout[white]\n"
 	}
@@ -433,6 +439,11 @@ func (ui *CursesUIViewImpl) SetupKeyboardHandlers(controller *UIController) {
 			// Space to start/pause workout
 			if event.Key() == tcell.KeyRune && event.Rune() == ' ' {
 				controller.ToggleWorkout()
+				return nil
+			}
+			// 'n' to skip to the next block
+			if event.Key() == tcell.KeyRune && event.Rune() == 'n' {
+				controller.SkipWorkoutBlock()
 				return nil
 			}
 			// 'x' to stop workout
@@ -653,7 +664,7 @@ func (ui *CursesUIViewImpl) updateWorkoutDisplay(state WorkoutState) {
 		if state.Workout != nil {
 			text = "\n"
 			text += fmt.Sprintf("  [yellow]%s[white]\n\n", state.Workout.Name)
-			text += fmt.Sprintf("  [gray]Duration:[white] %s\n\n", formatDuration(state.Workout.TotalDuration()))
+			text += fmt.Sprintf("  [gray]Duration:[white] %s\n\n", formatWorkoutDuration(state.Workout))
 			text += "  [green]Ready to start[white]\n\n"
 			text += "  [gray]Press[white] [yellow]Space[white] [gray]to start[white]\n"
 		}
@@ -685,20 +696,33 @@ func (ui *CursesUIViewImpl) formatActiveWorkoutDisplay(state WorkoutState, pause
 	}
 
 	// Overall timing
+	text += fmt.Sprintf("  [gray]Time:[white]      %s\n", time.Now().Format(time.TimeOnly))
 	text += fmt.Sprintf("  [gray]Elapsed:[white]   %s\n", formatDurationMMSS(state.ElapsedTime))
-	text += fmt.Sprintf("  [gray]Remaining:[white] %s\n\n", formatDurationMMSS(state.RemainingTime))
+	remainingPrefix := ""
+	if state.Workout.IsOpenEnded() {
+		remainingPrefix = "at least "
+	}
+	text += fmt.Sprintf("  [gray]Remaining:[white] %s%s\n\n", remainingPrefix, formatDurationMMSS(state.RemainingTime))
 
 	// Current block info
 	if len(state.Workout.Blocks) > 0 && state.CurrentBlockIdx < len(state.Workout.Blocks) {
 		currentBlock := state.Workout.Blocks[state.CurrentBlockIdx]
 
 		text += fmt.Sprintf("  [cyan]Current Block[white] (%d/%d)\n", state.CurrentBlockIdx+1, len(state.Workout.Blocks))
-		text += fmt.Sprintf("  [gray]Block Time:[white] %s / %s\n", formatDurationMMSS(state.BlockElapsedTime), formatDurationMMSS(currentBlock.Duration))
+		if state.WaitingForTarget {
+			text += fmt.Sprintf("  [yellow]Reaching target HR[white] %s [gray](then hold %s)[white]\n", formatDurationMMSS(state.BlockElapsedTime), formatDurationMMSS(currentBlock.Duration))
+		} else {
+			text += fmt.Sprintf("  [gray]Block Time:[white] %s / %s\n", formatDurationMMSS(state.BlockElapsedTime), formatDurationMMSS(currentBlock.Duration))
+		}
 
 		// Target based on block mode
 		if currentBlock.TargetMode == BlockTargetModeHeartRate {
 			text += fmt.Sprintf("  [red]♥[white] Target HR:    [yellow]%d[white] bpm\n", state.TargetHeartRate)
 			text += fmt.Sprintf("  [blue]⚡[white] Target Power: [yellow]%d[white] W [gray](auto)[white]\n", state.TargetPowerWatts)
+			if state.HeartRateLost {
+				text += "  [red]No heart rate signal - holding minimum power[white]\n"
+				text += "  [gray]Reconnect the monitor in Device Management (press 1)[white]\n"
+			}
 		} else {
 			// FTP mode
 			text += fmt.Sprintf("  [blue]⚡[white] Target Power: [yellow]%d[white] W", state.TargetPowerWatts)
@@ -720,13 +744,7 @@ func (ui *CursesUIViewImpl) formatActiveWorkoutDisplay(state WorkoutState, pause
 		if nextBlockIdx < len(state.Workout.Blocks) {
 			nextBlock := state.Workout.Blocks[nextBlockIdx]
 			text += "\n  [gray]Next Block:[white]\n"
-			if nextBlock.TargetMode == BlockTargetModeHeartRate {
-				text += fmt.Sprintf("    [gray]%.0f%% Max HR for %s[white]\n", nextBlock.TargetMaxHRMult*100, formatDuration(nextBlock.Duration))
-			} else if nextBlock.StartFTPMult == nextBlock.EndFTPMult {
-				text += fmt.Sprintf("    [gray]%.0f%% FTP for %s[white]\n", nextBlock.StartFTPMult*100, formatDuration(nextBlock.Duration))
-			} else {
-				text += fmt.Sprintf("    [gray]%.0f%% → %.0f%% FTP for %s[white]\n", nextBlock.StartFTPMult*100, nextBlock.EndFTPMult*100, formatDuration(nextBlock.Duration))
-			}
+			text += fmt.Sprintf("    [gray]%s for %s[white]\n", nextBlock.TargetDescription(), formatDuration(nextBlock.Duration))
 		} else {
 			text += "\n  [gray]Next Block:[white] [green]Finish![white]\n"
 		}
@@ -746,7 +764,7 @@ func (ui *CursesUIViewImpl) formatActiveWorkoutDisplay(state WorkoutState, pause
 	if paused {
 		text += "  [yellow]Space[white] Resume  |  [yellow]X[white] Stop\n"
 	} else {
-		text += "  [yellow]Space[white] Pause  |  [yellow]X[white] Stop\n"
+		text += "  [yellow]Space[white] Pause  |  [yellow]N[white] Next Block  |  [yellow]X[white] Stop\n"
 	}
 
 	return text

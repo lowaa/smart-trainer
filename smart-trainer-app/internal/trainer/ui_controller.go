@@ -157,6 +157,11 @@ func (c *UIController) PauseWorkout() {
 	c.workoutManager.Pause()
 }
 
+// SkipWorkoutBlock moves the running workout to its next block
+func (c *UIController) SkipWorkoutBlock() {
+	c.workoutManager.SkipBlock()
+}
+
 // StopWorkout stops the workout and resets to ready state
 func (c *UIController) StopWorkout() {
 	c.workoutManager.Stop()

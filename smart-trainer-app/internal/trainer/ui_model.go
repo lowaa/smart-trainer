@@ -5,6 +5,7 @@ import (
 	"log"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/lowaak/smart-trainer/smart-trainer-app/internal/bt"
 	"github.com/lowaak/smart-trainer/smart-trainer-app/internal/events"
@@ -40,6 +41,7 @@ type UIModel struct {
 	uiState                          UIState
 	latestDataEvent                  *events.ChannelEvent[MetricData]
 	latestData                       MetricData
+	metricUpdatedAt                  map[MetricID]time.Time
 	trainerControlEvent              *events.ChannelEvent[TrainerControlState]
 	trainerControlState              TrainerControlState
 	workoutStateEvent                *events.ChannelEvent[WorkoutState]
@@ -73,6 +75,7 @@ func NewUIModel(manager bt.BTManagerInterface, logger *log.Logger, uiLogChan <-c
 		uiState:                          UIState{Mode: UIModeDeviceManagement},
 		latestDataEvent:                  events.NewChannelEvent[MetricData](true),
 		latestData:                       make(MetricData),
+		metricUpdatedAt:                  make(map[MetricID]time.Time),
 		trainerControlEvent:              events.NewChannelEvent[TrainerControlState](true),
 		trainerControlState:              TrainerControlState{Mode: TrainerControlModeNone, TargetPowerWatts: 100},
 		workoutStateEvent:                events.NewChannelEvent[WorkoutState](true),
@@ -190,16 +193,21 @@ func (m *UIModel) GetLatestData() MetricData {
 
 // SetMetric updates a single metric value and notifies listeners
 func (m *UIModel) SetMetric(metricID MetricID, value float64) {
-	m.mu.Lock()
-	m.latestData[metricID] = value
-	// Create a copy for notification
-	dataCopy := make(MetricData)
-	for k, v := range m.latestData {
-		dataCopy[k] = v
-	}
-	m.mu.Unlock()
+	m.SetMetrics(MetricData{metricID: value})
+}
 
-	m.latestDataEvent.Notify(dataCopy)
+// GetFreshMetric returns the latest value of a metric, or nil if it was not updated within maxAge of now.
+// latestData keeps the last value after a sensor disconnects, so it cannot show that a signal was lost.
+func (m *UIModel) GetFreshMetric(metricID MetricID, now time.Time, maxAge time.Duration) *float64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	updatedAt, ok := m.metricUpdatedAt[metricID]
+	if !ok || now.Sub(updatedAt) > maxAge {
+		return nil
+	}
+	value := m.latestData[metricID]
+	return &value
 }
 
 // SetMetrics updates multiple metric values and notifies listeners once
@@ -209,8 +217,10 @@ func (m *UIModel) SetMetrics(metrics MetricData) {
 	}
 
 	m.mu.Lock()
+	now := time.Now()
 	for k, v := range metrics {
 		m.latestData[k] = v
+		m.metricUpdatedAt[k] = now
 	}
 	// Create a copy for notification
 	dataCopy := make(MetricData)

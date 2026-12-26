@@ -1,6 +1,9 @@
 package trainer
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // Bluetooth Service and Characteristic UUIDs for bike training
 const (
@@ -517,6 +520,28 @@ const (
 	BlockTargetModeHeartRate                        // Target heart rate zone
 )
 
+// TargetReach defines whether a HeartRate mode block waits for the rider to reach the target.
+// The wait has no time limit, and the block's Duration only starts when the target is reached.
+type TargetReach int
+
+const (
+	TargetReachNone    TargetReach = iota // Duration starts with the block
+	TargetReachRising                     // Ride all out until heart rate rises to the target
+	TargetReachFalling                    // Ride at minimum power until heart rate falls to the target, and during the hold
+)
+
+// IsReached returns true if the block does not need to wait any longer
+func (r TargetReach) IsReached(targetHR, currentHR float64) bool {
+	switch r {
+	case TargetReachRising:
+		return currentHR >= targetHR
+	case TargetReachFalling:
+		return currentHR <= targetHR
+	default:
+		return true
+	}
+}
+
 // WorkoutBlock represents a single block/interval in a workout
 type WorkoutBlock struct {
 	TargetMode BlockTargetMode // What metric this block targets
@@ -528,10 +553,66 @@ type WorkoutBlock struct {
 	// HeartRate mode fields (use NotSet when TargetMode is not HeartRate)
 	TargetMaxHRMult float64 // Target as max heart rate multiplier (e.g., 0.65 = 65% max HR)
 
+	TargetReach TargetReach
+
 	// Cadence target (applies to all modes)
 	TargetCadence int // Target cadence in RPM (0 means no specific target)
 
-	Duration time.Duration // Duration of this block
+	Duration time.Duration // Duration of this block, not including any wait to reach the target
+}
+
+// TargetDescription returns the block's target for display, e.g. "85% Max HR" or "50% → 65% FTP"
+func (b *WorkoutBlock) TargetDescription() string {
+	if b.TargetReach != TargetReachNone {
+		return fmt.Sprintf("Reach %.0f%% Max HR, hold", b.TargetMaxHRMult*100)
+	}
+	if b.TargetMode == BlockTargetModeHeartRate {
+		return fmt.Sprintf("%.0f%% Max HR", b.TargetMaxHRMult*100)
+	}
+	if b.StartFTPMult == b.EndFTPMult {
+		return fmt.Sprintf("%.0f%% FTP", b.StartFTPMult*100)
+	}
+	return fmt.Sprintf("%.0f%% → %.0f%% FTP", b.StartFTPMult*100, b.EndFTPMult*100)
+}
+
+// HRIntervals describes repeated work/recovery intervals that both target a heart rate.
+// Each interval lasts as long as it takes to reach the target, plus the hold time.
+type HRIntervals struct {
+	WorkMaxHRMult     float64 // e.g., 0.85 = 85% max HR
+	WorkHold          time.Duration
+	RecoveryMaxHRMult float64
+	RecoveryHold      time.Duration
+	Repeats           int
+	TargetCadence     int
+}
+
+// Blocks expands the intervals into a warmup, the work/recovery repeats and a cooldown
+func (h *HRIntervals) Blocks() []WorkoutBlock {
+	hrBlock := func(maxHRMult float64, reach TargetReach, hold time.Duration) WorkoutBlock {
+		return WorkoutBlock{
+			TargetMode:      BlockTargetModeHeartRate,
+			TargetMaxHRMult: maxHRMult,
+			TargetReach:     reach,
+			StartFTPMult:    NotSet,
+			EndFTPMult:      NotSet,
+			TargetCadence:   h.TargetCadence,
+			Duration:        hold,
+		}
+	}
+
+	// Warmup and cooldown use FTP: from a resting heart rate, an HR target would go straight to maximum power
+	blocks := []WorkoutBlock{
+		{StartFTPMult: 0.50, EndFTPMult: 0.65, TargetCadence: h.TargetCadence, Duration: 2 * time.Minute},
+	}
+	for range h.Repeats {
+		blocks = append(blocks,
+			hrBlock(h.WorkMaxHRMult, TargetReachRising, h.WorkHold),
+			hrBlock(h.RecoveryMaxHRMult, TargetReachFalling, h.RecoveryHold),
+		)
+	}
+	return append(blocks,
+		WorkoutBlock{StartFTPMult: 0.50, EndFTPMult: 0.40, TargetCadence: h.TargetCadence, Duration: 2 * time.Minute},
+	)
 }
 
 // Workout represents a structured workout with multiple blocks
@@ -540,7 +621,17 @@ type Workout struct {
 	Blocks []WorkoutBlock // Ordered list of workout blocks
 }
 
-// TotalDuration returns the total duration of all blocks in the workout
+// IsOpenEnded returns true if any block waits for a target, which makes TotalDuration a minimum
+func (w *Workout) IsOpenEnded() bool {
+	for _, block := range w.Blocks {
+		if block.TargetReach != TargetReachNone {
+			return true
+		}
+	}
+	return false
+}
+
+// TotalDuration returns the total duration of all blocks in the workout, not including waits to reach a target
 func (w *Workout) TotalDuration() time.Duration {
 	var total time.Duration
 	for _, block := range w.Blocks {
@@ -746,6 +837,20 @@ var AllWorkouts = []Workout{
 			},
 		},
 	},
+	{
+		Name: "HR Intervals 85%/70% - 5x(30s/15s hold)",
+		Blocks: (&HRIntervals{
+			// Heart rate lags behind power, so a higher target makes the effort minutes long, not a burst
+			WorkMaxHRMult: 0.85,
+			WorkHold:      30 * time.Second,
+			// In logged rides, heart rate levelled off at 60-65% between efforts, even without
+			// pedalling, so a much lower target may never be reached.
+			RecoveryMaxHRMult: 0.70,
+			RecoveryHold:      15 * time.Second,
+			Repeats:           5,
+			TargetCadence:     90,
+		}).Blocks(),
+	},
 }
 
 // WorkoutStatus represents the current status of a workout
@@ -764,11 +869,13 @@ type WorkoutState struct {
 	Workout            *Workout      // The loaded workout (nil if none)
 	CurrentBlockIdx    int           // Index of the current block (0-based)
 	ElapsedTime        time.Duration // Total elapsed time in workout
-	RemainingTime      time.Duration // Time remaining in workout
-	BlockElapsedTime   time.Duration // Elapsed time in current block
+	RemainingTime      time.Duration // Time remaining in workout (a minimum if the workout is open ended)
+	WaitingForTarget   bool          // Current block has not reached its target, so its Duration has not started
+	BlockElapsedTime   time.Duration // Elapsed time in current block, restarting when the target is reached
 	BlockRemainingTime time.Duration // Time remaining in current block
 	CurrentTargetFTP   float64       // Current target FTP multiplier (interpolated for ramps)
 	TargetPowerWatts   int16         // Computed target power in watts (for UI display)
+	HeartRateLost      bool          // HR mode block has no recent heart rate, so power is held at the minimum
 	TargetHeartRate    int16         // Target heart rate in bpm (for HR mode blocks, 0 otherwise)
 	AvgPowerWatts      float64       // Time-weighted average power since workout start
 	AvgHeartRate       float64       // Time-weighted average heart rate since workout start

@@ -119,7 +119,7 @@ func runNormalMode(logger *log.Logger, uiLogChan <-chan string) {
 	deviceHandler := trainer.NewDeviceHandler(model, manager, logger)
 
 	// Create workout manager for workout execution
-	workoutManager := trainer.NewWorkoutManager(model, deviceHandler, logger)
+	workoutManager := trainer.NewWorkoutManager(model, deviceHandler, trainer.NewRideRecorder(trainer.DefaultRideDir(), logger), logger)
 
 	controller := trainer.NewUIController(model, deviceHandler, workoutManager, logger)
 	autoInit := trainer.NewAutoInitService(model, deviceHandler, logger)
@@ -165,8 +165,11 @@ func runTestMode(logger *log.Logger, uiLogChan <-chan string) {
 	// Create device handler for BT device management
 	deviceHandler := trainer.NewDeviceHandler(model, mockManager, logger)
 
+	// Keep simulated rides apart from real ones
+	rideDir := filepath.Join(trainer.DefaultRideDir(), "test")
+
 	// Create workout manager for workout execution
-	workoutManager := trainer.NewWorkoutManager(model, deviceHandler, logger)
+	workoutManager := trainer.NewWorkoutManager(model, deviceHandler, trainer.NewRideRecorder(rideDir, logger), logger)
 
 	controller := trainer.NewUIController(model, deviceHandler, workoutManager, logger)
 	autoInit := trainer.NewAutoInitService(model, deviceHandler, logger)
